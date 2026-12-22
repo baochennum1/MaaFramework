@@ -231,9 +231,12 @@ void MessageInput::start_window_tracking(int x, int y)
     tracking_stop_deadline_ticks_ = 0;
     tracking_x_ = x;
     tracking_y_ = y;
-    pending_mouse_x_ = 0;
-    pending_mouse_y_ = 0;
-    has_pending_mouse_ = false;
+    // 拖动中更新目标点时，保留跟踪线程上一帧因锁冲突延后的硬件位移。
+    if (config_.mode != Mode::PostMessage || !tracking_active_.load() || !mouse_down_sent_.load()) {
+        pending_mouse_x_ = 0;
+        pending_mouse_y_ = 0;
+        has_pending_mouse_ = false;
+    }
     s_active_instance_ = this;
     tracking_active_ = true;
 }
@@ -351,6 +354,39 @@ void MessageInput::restore_pos()
     }
 }
 
+std::unique_lock<std::mutex> MessageInput::lock_window_position(TrackingClock::time_point deadline)
+{
+    if (deadline == TrackingClock::time_point::max()) {
+        return std::unique_lock(window_pos_mutex_);
+    }
+
+    std::unique_lock lock(window_pos_mutex_, std::defer_lock);
+    while (TrackingClock::now() < deadline) {
+        if (lock.try_lock()) {
+            break;
+        }
+    }
+    return lock;
+}
+
+void MessageInput::wait_for_pending_window_move(TrackingClock::time_point deadline)
+{
+    if (!pending_window_pos_) {
+        return;
+    }
+
+    RECT actual { };
+    while (TrackingClock::now() < deadline) {
+        if (!GetWindowRect(hwnd_, &actual)) {
+            break;
+        }
+        if (actual.left == pending_window_pos_->x && actual.top == pending_window_pos_->y) {
+            pending_window_pos_.reset();
+            break;
+        }
+    }
+}
+
 bool MessageInput::move_window_to_align_cursor(int x, int y)
 {
     if (!hwnd_) {
@@ -401,16 +437,8 @@ bool MessageInput::move_window_to_align_cursor(int x, int y)
         return false;
     }
 
-    // 跨线程移动窗口和投递鼠标消息各自异步，拖动时游戏可能先读到上一个点的窗口位置。
-    // 只等当前这次对齐，目标窗口响应慢时仍按原路径发消息，避免阻塞后续抬手。
-    if (config_.mode == Mode::PostMessage && mouse_down_sent_.load()) {
-        constexpr auto alignment_budget = std::chrono::microseconds(200);
-        const auto deadline = std::chrono::steady_clock::now() + alignment_budget;
-        RECT actual { };
-        while (GetWindowRect(hwnd_, &actual) && (actual.left != new_left || actual.top != new_top)
-               && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::yield();
-        }
+    if (config_.mode == Mode::PostMessage) {
+        pending_window_pos_ = POINT { new_left, new_top };
     }
 
     return true;
@@ -530,7 +558,7 @@ bool MessageInput::best_effort_release_mouse(const char* reason)
     return send_or_post_w(target, msg_info.message, msg_info.w_param, lParam);
 }
 
-bool MessageInput::prepare_mouse_position(int x, int y)
+bool MessageInput::prepare_mouse_position(int x, int y, std::unique_lock<std::mutex>& position_lock)
 {
     if (config_.with_window_pos && window_pos_invalid_movement_.load()) {
         LogWarn << "WithWindowPos guard: previous invalid movement, reject input" << VAR(x) << VAR(y);
@@ -548,18 +576,39 @@ bool MessageInput::prepare_mouse_position(int x, int y)
         return true;
     }
 
-    if (config_.with_window_pos) {
-        if (config_.track_hardware_mouse) {
-            start_window_tracking(x, y);
-        }
-
-        if (!move_window_to_align_cursor(x, y)) {
-            return false;
-        }
-
+    if (!config_.with_window_pos) {
         return true;
     }
 
+    // 等锁、等上一帧和本次对齐共用一个预算，超时照常投递消息，避免拖延抬手。
+    const bool posted = config_.mode == Mode::PostMessage;
+    const bool dragging = posted && mouse_down_sent_.load();
+    constexpr auto alignment_budget = std::chrono::microseconds(200);
+    const auto deadline = dragging ? TrackingClock::now() + alignment_budget : TrackingClock::time_point::max();
+    if (posted && config_.track_hardware_mouse) {
+        position_lock = lock_window_position(deadline);
+        if (window_pos_invalid_movement_.load()) {
+            return false;
+        }
+        if (!position_lock) {
+            // 跟踪帧仍在移动窗口，本次只发鼠标消息，不再排入另一次窗口移动。
+            return true;
+        }
+    }
+
+    if (config_.track_hardware_mouse) {
+        start_window_tracking(x, y);
+    }
+    if (dragging) {
+        // 上一帧还没执行时，旧窗口位置可能恰好等于这次的目标。
+        wait_for_pending_window_move(deadline);
+    }
+    if (!move_window_to_align_cursor(x, y)) {
+        return false;
+    }
+    if (dragging) {
+        wait_for_pending_window_move(deadline);
+    }
     return true;
 }
 
@@ -644,6 +693,11 @@ void MessageInput::resume_target_process()
 
 void MessageInput::process_pending_mouse_frame()
 {
+    // 输入线程从计算位置到投递鼠标消息期间，跟踪线程保留位移，下一帧再处理。
+    std::unique_lock lock(window_pos_mutex_, std::try_to_lock);
+    if (!lock || !tracking_active_.load() || !has_pending_mouse_.load()) {
+        return;
+    }
     has_pending_mouse_ = false;
 
     // 原子读取并清零累积的 delta（exchange 保证不丢失并发写入）
@@ -708,6 +762,10 @@ void MessageInput::process_pending_mouse_frame()
         LogError << "SetWindowPos failed in tracking frame" << VAR(hwnd_) << VAR(new_left) << VAR(new_top) << VAR(GetLastError());
         abort_windowpos_operation("tracking SetWindowPos failed");
         return;
+    }
+
+    if (config_.mode == Mode::PostMessage) {
+        pending_window_pos_ = POINT { new_left, new_top };
     }
 
     // 3. 释放光标到累积后的真实目标位置
@@ -938,7 +996,8 @@ bool MessageInput::touch_down(int contact, int x, int y, int pressure)
 
     save_pos();
 
-    if (!prepare_mouse_position(x, y)) {
+    std::unique_lock<std::mutex> position_lock;
+    if (!prepare_mouse_position(x, y, position_lock)) {
         if (config_.with_window_pos && window_pos_invalid_movement_.load()) {
             LogWarn << "WithWindowPos guard: previous invalid movement, reject input" << VAR(contact) << VAR(x) << VAR(y);
             std::ignore = best_effort_release_mouse("touch_down prepare after WithWindowPos abort");
@@ -1004,7 +1063,8 @@ bool MessageInput::touch_move(int contact, int x, int y, int pressure)
         return false;
     }
 
-    if (!prepare_mouse_position(x, y)) {
+    std::unique_lock<std::mutex> position_lock;
+    if (!prepare_mouse_position(x, y, position_lock)) {
         if (config_.with_window_pos && window_pos_invalid_movement_.load()) {
             LogWarn << "WithWindowPos guard: previous invalid movement, reject input" << VAR(contact) << VAR(x) << VAR(y);
             std::ignore = best_effort_release_mouse("touch_move prepare after WithWindowPos abort");
@@ -1177,7 +1237,8 @@ bool MessageInput::scroll(int dx, int dy)
 
     save_pos();
 
-    if (!prepare_mouse_position(target_pos.first, target_pos.second)) {
+    std::unique_lock<std::mutex> position_lock;
+    if (!prepare_mouse_position(target_pos.first, target_pos.second, position_lock)) {
         if (config_.with_window_pos && window_pos_invalid_movement_.load()) {
             LogWarn << "WithWindowPos guard: previous invalid movement, reject input" << VAR(dx) << VAR(dy);
             std::ignore = best_effort_release_mouse("scroll prepare after WithWindowPos abort");

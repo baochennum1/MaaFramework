@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 MAA_CTRL_UNIT_NS_BEGIN
@@ -75,10 +76,12 @@ private:
     HWND get_active_hwnd();
     LPARAM make_mouse_lparam(HWND target, int x, int y);
 
-    // 在发鼠标消息前把系统状态调整到目标窗口愿意接受的位置。
-    bool prepare_mouse_position(int x, int y);
+    // 保持窗口位置锁到鼠标消息投递完毕，避免跟踪帧在中途移动窗口。
+    bool prepare_mouse_position(int x, int y, std::unique_lock<std::mutex>& position_lock);
 
     // WithWindowPos 模式：移动窗口使客户区坐标 (x,y) 与当前鼠标位置重合
+    std::unique_lock<std::mutex> lock_window_position(TrackingClock::time_point deadline);
+    void wait_for_pending_window_move(TrackingClock::time_point deadline);
     bool move_window_to_align_cursor(int x, int y);
     bool is_window_move_allowed(int new_left, int new_top, const RECT& current_rect, const char* reason);
     void abort_windowpos_operation(const char* reason);
@@ -112,6 +115,8 @@ private:
     void tracking_thread_func();
     void cleanup_tracking_thread(bool init_reported);
     void process_pending_mouse_frame();
+    std::mutex window_pos_mutex_;
+    std::optional<POINT> pending_window_pos_;
     std::thread tracking_thread_;
     std::atomic_bool tracking_exit_ = false;
     std::atomic_bool tracking_active_ = false;
